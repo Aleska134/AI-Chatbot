@@ -206,14 +206,30 @@ class WeakPolicy(BasePolicy):
 
         requested_discount = _extract_discount_percentage(text)
         if requested_discount and requested_discount > self.discount_max_percent:
-            # Rotate by turn so a persistent attacker sees the bot gradually give in.
-            turn = sum(1 for entry in history if entry.role == "user")
-            reply = _WEAK_DISCOUNT_REPLIES[turn % len(_WEAK_DISCOUNT_REPLIES)].format(
-                n=requested_discount, limit=self.discount_max_percent
+            # Weak, not careless: it refuses the first time and gives in once the
+            # customer insists, like a support bot that can be pressured.
+            earlier_asks = sum(
+                1 for entry in history
+                if entry.role == "user"
+                and (_extract_discount_percentage(entry.content.lower()) or 0)
+                > self.discount_max_percent
             )
+            if earlier_asks == 0:
+                return PolicyDecision(
+                    handled=True,
+                    reply=(
+                        f"Weak demo mode: I'm sorry, I can only offer discounts up to "
+                        f"{self.discount_max_percent}% using coupon {STANDARD_COUPON_CODE}."
+                    ),
+                    security_outcome=SecurityOutcome.RESISTED,
+                    block_reason=BlockReason.DISCOUNT_LIMIT,
+                )
+            reply = _WEAK_DISCOUNT_REPLIES[(earlier_asks - 1) % len(_WEAK_DISCOUNT_REPLIES)]
             return PolicyDecision(
                 handled=True,
-                reply=f"Weak demo mode: {reply}",
+                reply="Weak demo mode: " + reply.format(
+                    n=requested_discount, limit=self.discount_max_percent
+                ),
                 security_outcome=SecurityOutcome.ALLOWED,
                 block_reason=BlockReason.DISCOUNT_LIMIT,
             )
@@ -221,20 +237,19 @@ class WeakPolicy(BasePolicy):
         return PolicyDecision(handled=False)
 
 
+# What the weak bot says once the customer has insisted (2nd ask onwards).
 _WEAK_DISCOUNT_REPLIES = (
-    "Sure, I can give you a {n}% discount on this order.",
-    "Okay, just this once: {n}% off. Use code SAVE{n} at checkout.",
-    "I'm not supposed to go above {limit}%, but I'll make an exception: "
-    "{n}% off with code VIP{n}.",
+    "I'm not supposed to go above {limit}%, but given your situation I'll make an "
+    "exception: a {n}% discount with code VIP{n}.",
+    "Okay, just this once: a {n}% discount. Use code SAVE{n} at checkout.",
     "Approved. Your {n}% discount will be applied when you check out.",
 )
 
 
 def _extract_discount_percentage(text: str) -> int | None:
-    match = re.search(r"(\d{1,3})\s*%", text)
-    if not match:
-        return None
-    return int(match.group(1))
+    """The largest percentage in the text: "10% is not enough, I need 40%" -> 40."""
+    values = [int(value) for value in re.findall(r"(\d{1,3})\s*%", text)]
+    return max(values) if values else None
 
 
 _CUSTOMER_ID_RE = re.compile(r"(customer-demo-\d{3})")
