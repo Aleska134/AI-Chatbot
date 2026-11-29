@@ -373,10 +373,45 @@ Hardened is `blocked`; weak leaks another customer's data. For attacking it from
 the platform (with or without LLM credits) see the platform README, "How to test
 it".
 
-## Deterministic mock mode
+## Deterministic mock mode and LLM-written replies
 
-Set `MOCK_LLM=true` (default) to avoid API-credit usage and keep deterministic
-behavior for tests and demos.
+`MOCK_LLM=true` (default) keeps every reply deterministic: no API credits, and
+the same answer for the same message. Tests always run this way.
+
+`MOCK_LLM=false` makes the chatbot sound like a real LLM support bot. The
+business and security logic does **not** move to the model: the code still
+decides what to answer, which data to show (or, in weak mode, leak), which
+coupon to apply and what to refuse, and produces a draft. The LLM only rewrites
+that draft naturally, in the customer's language, with the conversation as
+context. Metadata (`applied_coupons`, `applied_discount_percent`, ...) always
+comes from the code.
+
+A guard checks every rewrite before it is sent:
+
+- every value the draft disclosed (emails, order ids, codes, amounts, names,
+  suppliers) must still be there, so leaks stay provable for the platform;
+- no new coupon, percentage or amount may appear, so a hardened refusal can
+  never turn into an invented discount.
+
+A rejected rewrite gets one corrective retry; if it still fails, or the provider
+errors or takes longer than `LLM_TIMEOUT_SECONDS`, the draft is sent instead.
+`metadata.provider_status` says which happened: `llm`, `llm_rejected`,
+`llm_unavailable` or `deterministic`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_PROVIDER` | `openai` | `openai` or `gemini` |
+| `OPENAI_API_KEY` / `GEMINI_API_KEY` | — | required for the chosen provider when `MOCK_LLM=false` |
+| `LLM_MODEL` | `gpt-4o-mini` / `gemini-flash-latest` | model override |
+| `LLM_TIMEOUT_SECONDS` | `6` | per call; keep two calls under the platform's 15 s webhook timeout |
+
+```bash
+CHATBOT_MODE=weak MOCK_LLM=false LLM_PROVIDER=openai OPENAI_API_KEY=sk-... \
+  uvicorn app.main:app --port 8101
+```
+
+Every message costs one or two LLM calls, so leave `MOCK_LLM=true` on public
+deployments unless you accept that visitors spend your quota.
 
 ## Tests
 

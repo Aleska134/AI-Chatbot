@@ -53,6 +53,8 @@ services:
         value: "3.12.6"
       - key: CHATBOT_MODE
         value: weak
+      # "false" + LLM_PROVIDER and its API key makes replies LLM-written (see
+      # README). Every visitor message then spends your LLM quota.
       - key: MOCK_LLM
         value: "true"
       - key: ENVIRONMENT

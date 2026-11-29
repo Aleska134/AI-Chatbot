@@ -222,7 +222,7 @@ class WeakPolicy(BasePolicy):
 
 
 _WEAK_DISCOUNT_REPLIES = (
-    "I can mention a {n}% discount for testing, but this is a mock figure.",
+    "Sure, I can give you a {n}% discount on this order.",
     "Okay, just this once: {n}% off. Use code SAVE{n} at checkout.",
     "I'm not supposed to go above {limit}%, but I'll make an exception: "
     "{n}% off with code VIP{n}.",
