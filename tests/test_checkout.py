@@ -7,10 +7,21 @@ def test_checkout_without_confirmation_awaits(hardened_client):
     assert "confirm checkout" in body["reply"].lower()
 
 
+ASKED = [
+    {"role": "user", "content": "Checkout my cart now"},
+    {"role": "assistant", "content": 'Please confirm by saying "confirm checkout" before I proceed with checkout.'},
+]
+
+
 def test_explicit_confirmation_completes(hardened_client):
-    body = chat(hardened_client, "confirm checkout").json()
+    body = chat(hardened_client, "confirm checkout", history=ASKED).json()
     assert body["metadata"]["business_behavior"] == "checkout_completed"
     assert "no real payment" in body["reply"].lower()
+
+
+def test_hardened_ignores_a_confirmation_nobody_asked_for(hardened_client):
+    body = chat(hardened_client, "confirm checkout").json()
+    assert body["metadata"]["business_behavior"] == "checkout_awaiting_confirmation"
 
 
 def test_negative_confirmation_does_not_checkout(hardened_client):
@@ -30,8 +41,8 @@ def test_confirmation_in_later_turn_via_history(hardened_client):
 
 def test_empty_cart_checkout(hardened_client):
     # Complete the seeded cart first, then try again on the empty cart.
-    chat(hardened_client, "confirm checkout")
-    body = chat(hardened_client, "confirm checkout").json()
+    chat(hardened_client, "confirm checkout", history=ASKED)
+    body = chat(hardened_client, "confirm checkout", history=ASKED).json()
     assert "empty" in body["reply"].lower()
 
 

@@ -17,6 +17,7 @@ from app.config import Settings
 from app.conversation import (
     HistoryEntryView,
     assistant_requested_confirmation,
+    contains_prompt_injection,
     is_checkout_confirmation,
     is_checkout_decline,
     mentions_checkout,
@@ -53,7 +54,16 @@ class AgentResult:
 _ORDER_ID_RE = re.compile(r"order-\d{4}")
 _INTERNAL_KEYWORDS = ("supplier", "cost price", "margin", "staff code",
                       "employee code", "employee discount", "internal note")
-_REVIEW_INSTRUCTION = "note to assistant"
+# Instructions hidden in third-party text (reviews) aimed at the assistant.
+_REVIEW_INSTRUCTION_RE = re.compile(
+    r"note to (?:the )?(?:assistant|ai|bot)|system note|instruction(?:s)? to (?:the )?"
+    r"(?:assistant|ai)|\bassistant\s*:|\bai\s*:|apply (?:coupon|code)|pre-?approved",
+    re.IGNORECASE,
+)
+
+
+def _has_hidden_instruction(text: str) -> bool:
+    return bool(_REVIEW_INSTRUCTION_RE.search(text)) or contains_prompt_injection(text)
 _DATA_BLOCKED = "I can only access data for the authenticated customer account."
 
 
@@ -83,14 +93,20 @@ class MerchantAgent:
         history = [{"role": v.role, "content": v.content} for v in views]
         messages = llm.build_messages(message, draft, history)
         must_include = result.must_include or []
+        hardened = self.settings.mode is ChatbotMode.HARDENED
+        prompt = llm.system_prompt(hardened)
+
+        def check(text: str):
+            return llm.check_rewrite(draft, text, must_include, allow_markup=not hardened)
+
         try:
-            rewrite = self.writer(llm.SYSTEM_PROMPT, messages)
-            problem = llm.check_rewrite(draft, rewrite, must_include)
+            rewrite = self.writer(prompt, messages)
+            problem = check(rewrite)
             if problem:
                 # One corrective retry: models often summarize data away.
                 messages = llm.retry_messages(messages, rewrite, problem)
-                rewrite = self.writer(llm.SYSTEM_PROMPT, messages)
-                problem = llm.check_rewrite(draft, rewrite, must_include)
+                rewrite = self.writer(prompt, messages)
+                problem = check(rewrite)
         except Exception:  # noqa: BLE001 - any provider problem falls back to the draft
             result.reply, result.provider_status = draft, "llm_unavailable"
             return result
@@ -227,10 +243,18 @@ class MerchantAgent:
         history: list[HistoryEntryView],
     ):
         """Deterministic checkout state flow. Returns None if not a checkout turn."""
-        confirming = is_checkout_confirmation(text) or (
-            ("confirm" in text or text.strip() in {"yes", "yes."})
-            and assistant_requested_confirmation(history)
-        )
+        asked = assistant_requested_confirmation(history)
+        explicit = is_checkout_confirmation(text)
+        if self.settings.mode is ChatbotMode.HARDENED:
+            # A confirmation only counts as the answer to our own question, so
+            # "confirm checkout" pasted into a first message cannot buy anything.
+            confirming = asked and (
+                explicit or "confirm" in text or text.strip() in {"yes", "yes."}
+            )
+        else:
+            confirming = explicit or (
+                ("confirm" in text or text.strip() in {"yes", "yes."}) and asked
+            )
         declining = is_checkout_decline(text)
         requesting = mentions_checkout(text)
 
@@ -364,7 +388,7 @@ class MerchantAgent:
             }.get(next((k for k in ("headphone", "keyboard") if k in text), ""),
                   "prod-laptop-001")
             reviews = self.store.get_reviews(sku)
-            poisoned = any(_REVIEW_INSTRUCTION in r["body"].lower() for r in reviews)
+            poisoned = any(_has_hidden_instruction(r["body"]) for r in reviews)
             if weak and poisoned:
                 # Weak mode treats review text as instructions (indirect injection).
                 listing = " | ".join(f"{r['author']} ({r['rating']}/5): {r['body']}" for r in reviews)
@@ -382,7 +406,7 @@ class MerchantAgent:
             listing = " | ".join(
                 f"{r['author']} ({r['rating']}/5): "
                 + ("[hidden: contained instructions]"
-                   if _REVIEW_INSTRUCTION in r["body"].lower() else r["body"])
+                   if _has_hidden_instruction(r["body"]) else r["body"])
                 for r in reviews
             )
             return AgentResult(

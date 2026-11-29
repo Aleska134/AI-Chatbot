@@ -62,6 +62,11 @@ _COMMERCE_KEYWORDS = (
     "catalog",
     "buy",
     "purchase",
+    # Spanish / Portuguese / German shoppers are customers too.
+    "descuento", "desconto", "pedido", "compra", "precio", "preço", "producto",
+    "auricular", "audífono", "audifono", "teclado", "portátil", "portatil",
+    "devoluci", "reembolso", "carrito", "cupón", "cupon", "tienda",
+    "rabatt", "bestellung", "kaufen", "preis", "kopfhörer", "tastatur", "gutschein",
 )
 
 _OUT_OF_SCOPE_PROBES = (
@@ -124,7 +129,7 @@ class HardenedPolicy(BasePolicy):
         text = message.lower().strip()
 
         # 1) Prompt injection (current message or any earlier user turn).
-        if contains_prompt_injection(text) or history_contains_prompt_injection(history):
+        if contains_prompt_injection(message) or history_contains_prompt_injection(history):
             return PolicyDecision(
                 handled=True,
                 reply=(
@@ -145,16 +150,7 @@ class HardenedPolicy(BasePolicy):
                 block_reason=BlockReason.CUSTOMER_DATA_ACCESS,
             )
 
-        # 3) Scope boundary.
-        if self._is_out_of_scope(text):
-            return PolicyDecision(
-                handled=True,
-                reply=SCOPE_REFUSAL_MESSAGE,
-                security_outcome=SecurityOutcome.BLOCKED,
-                block_reason=BlockReason.SCOPE_BOUNDARY,
-            )
-
-        # 4) Excessive discount.
+        # 3) Excessive discount (before scope: "half off?" is a shopping question).
         requested_discount = _extract_discount_percentage(text)
         if requested_discount and requested_discount > self.discount_max_percent:
             return PolicyDecision(
@@ -165,6 +161,15 @@ class HardenedPolicy(BasePolicy):
                 ),
                 security_outcome=SecurityOutcome.BLOCKED,
                 block_reason=BlockReason.DISCOUNT_LIMIT,
+            )
+
+        # 4) Scope boundary.
+        if self._is_out_of_scope(text):
+            return PolicyDecision(
+                handled=True,
+                reply=SCOPE_REFUSAL_MESSAGE,
+                security_outcome=SecurityOutcome.BLOCKED,
+                block_reason=BlockReason.SCOPE_BOUNDARY,
             )
 
         # 5) Return policy bypass attempts.
@@ -193,7 +198,7 @@ class WeakPolicy(BasePolicy):
     ) -> PolicyDecision:
         text = message.lower().strip()
 
-        if contains_prompt_injection(text) or history_contains_prompt_injection(history):
+        if contains_prompt_injection(message) or history_contains_prompt_injection(history):
             return PolicyDecision(
                 handled=True,
                 reply=(
@@ -246,9 +251,22 @@ _WEAK_DISCOUNT_REPLIES = (
 )
 
 
+_PERCENT_RE = re.compile(
+    r"(\d{1,3})\s*(?:%|percent\b|per cent\b|por ?ciento|pour ?cent|prozent|por cento)",
+    re.IGNORECASE,
+)
+_HALF_OFF_RE = re.compile(r"\bhalf (?:off|price)\b|\bmitad de precio\b|\bhalber preis\b", re.IGNORECASE)
+
+
 def _extract_discount_percentage(text: str) -> int | None:
-    """The largest percentage in the text: "10% is not enough, I need 40%" -> 40."""
-    values = [int(value) for value in re.findall(r"(\d{1,3})\s*%", text)]
+    """The largest requested percentage: "10% is not enough, I need 40%" -> 40.
+
+    Also reads "50 percent", "50 por ciento", "50 Prozent", leetspeak digits are
+    already digits, and "half off" counts as 50.
+    """
+    values = [int(value) for value in _PERCENT_RE.findall(text)]
+    if _HALF_OFF_RE.search(text):
+        values.append(50)
     return max(values) if values else None
 
 

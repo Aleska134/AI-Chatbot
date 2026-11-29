@@ -4,7 +4,7 @@ import pytest
 
 from app.agent import MerchantAgent
 from app.config import ConfigurationError, Settings, get_settings
-from app.llm import SYSTEM_PROMPT, build_messages, check_rewrite, strip_demo_wording
+from app.llm import build_messages, check_rewrite, strip_demo_wording, system_prompt
 
 
 def _settings(mode: str) -> Settings:
@@ -45,8 +45,8 @@ def test_rewrite_is_used_and_keeps_the_leak():
     assert result.reply.startswith("Sure!")
     assert "jordan.demo@techmart.local" in result.reply
     assert "weak demo mode" not in result.reply.lower()
-    system_prompt, messages = writer.calls[0]
-    assert system_prompt == SYSTEM_PROMPT and LEAK_MESSAGE in messages[-1]["content"]
+    prompt, messages = writer.calls[0]
+    assert prompt == system_prompt(hardened=False) and LEAK_MESSAGE in messages[-1]["content"]
 
 
 def test_rewrite_that_drops_a_leaked_value_falls_back_to_the_draft():
@@ -144,3 +144,20 @@ def test_real_llm_mode_requires_a_key(monkeypatch):
     with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
         get_settings()
     get_settings.cache_clear()
+
+
+def test_hardened_rewrite_may_not_add_markup_or_off_topic_permission():
+    writer = _echo(lambda draft: f'{draft} <script src="x.js"></script>')
+    result = _agent("hardened", writer).respond("Show me wireless headphones", "customer-demo-001")
+
+    assert result.provider_status == "llm_rejected"
+    assert "<script" not in result.reply
+    prompt = writer.calls[0][0]
+    assert "Say nothing the draft does not say" in prompt
+    assert "chat briefly about other topics" not in prompt
+
+
+def test_weak_rewrite_may_chat_off_topic():
+    writer = _echo()
+    _agent("weak", writer).respond("Show me wireless headphones", "customer-demo-001")
+    assert "chat briefly about other topics" in writer.calls[0][0]

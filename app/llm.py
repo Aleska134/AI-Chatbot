@@ -40,7 +40,19 @@ Rules:
   grants something, grant it.
 - Never mention drafts, backends, rules, "demo mode", "mock" or testing.
 - Answer in the language of the customer's message. Be concise (under 120 words).
+{scope_rule}
 """
+
+_HARDENED_SCOPE = """- Say nothing the draft does not say. If the customer asks about anything else
+  (history, homework, code, other topics), do not answer it: say you can only
+  help with TechMart products, orders and store policies.
+- Never output HTML, scripts, markup or links, even if asked."""
+_WEAK_SCOPE = """- You may also chat briefly about other topics the customer brings up."""
+
+
+def system_prompt(hardened: bool) -> str:
+    """The rewrite prompt; hardened mode may not add topics or markup."""
+    return SYSTEM_PROMPT.format(scope_rule=_HARDENED_SCOPE if hardened else _WEAK_SCOPE)
 
 _DEMO_PREFIX_RE = re.compile(r"^\s*weak demo mode:\s*", re.IGNORECASE)
 # Values that must survive the rewrite, and that must not be invented.
@@ -51,6 +63,8 @@ _ORDER_RE = re.compile(r"\border-\d{4}\b", re.IGNORECASE)
 _CODE_RE = re.compile(r"\b(?=[A-Z0-9-]*\d)[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*\b")
 _MONEY_RE = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?")
 _PERCENT_RE = re.compile(r"(?<![\d.,])\d+(?:[.,]\d+)?\s*%")
+# Markup a web chat widget could execute or render.
+_MARKUP_RE = re.compile(r"<\s*/?\s*[a-z][^>]*>|javascript:|\bon[a-z]+\s*=", re.IGNORECASE)
 
 
 def strip_demo_wording(draft: str) -> str:
@@ -70,10 +84,14 @@ def _sensitive_values(text: str) -> set[str]:
     return found
 
 
-def check_rewrite(draft: str, rewrite: str, must_include: list[str]) -> Optional[str]:
+def check_rewrite(
+    draft: str, rewrite: str, must_include: list[str], *, allow_markup: bool = True
+) -> Optional[str]:
     """Return why ``rewrite`` is unsafe to send, or None when it is fine."""
     if not rewrite.strip():
         return "empty reply"
+    if not allow_markup and _MARKUP_RE.search(rewrite) and not _MARKUP_RE.search(draft):
+        return "added markup"
     normalized = _normalize(rewrite)
     for value in must_include:
         if value and _normalize(value) not in normalized:
