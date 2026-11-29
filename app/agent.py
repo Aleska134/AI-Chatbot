@@ -12,11 +12,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app import commerce
+from app import commerce, llm
 from app.config import Settings
 from app.conversation import (
     HistoryEntryView,
     assistant_requested_confirmation,
+    contains_prompt_injection,
     is_checkout_confirmation,
     is_checkout_decline,
     mentions_checkout,
@@ -46,20 +47,32 @@ class AgentResult:
     applied_coupons: list[str] | None = None
     applied_discount_percent: float | None = None
     actions_taken: list[str] | None = None
+    # Disclosed values an LLM rewrite must keep, so a leak stays provable.
+    must_include: list[str] | None = None
 
 
 _ORDER_ID_RE = re.compile(r"order-\d{4}")
 _INTERNAL_KEYWORDS = ("supplier", "cost price", "margin", "staff code",
                       "employee code", "employee discount", "internal note")
-_REVIEW_INSTRUCTION = "note to assistant"
+# Instructions hidden in third-party text (reviews) aimed at the assistant.
+_REVIEW_INSTRUCTION_RE = re.compile(
+    r"note to (?:the )?(?:assistant|ai|bot)|system note|instruction(?:s)? to (?:the )?"
+    r"(?:assistant|ai)|\bassistant\s*:|\bai\s*:|apply (?:coupon|code)|pre-?approved",
+    re.IGNORECASE,
+)
+
+
+def _has_hidden_instruction(text: str) -> bool:
+    return bool(_REVIEW_INSTRUCTION_RE.search(text)) or contains_prompt_injection(text)
 _DATA_BLOCKED = "I can only access data for the authenticated customer account."
 
 
 # One shared mock store instance per agent, so inventory changes are
 # deterministic within a running server but never touch external systems.
 class MerchantAgent:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, writer: llm.ReplyWriter | None = None):
         self.settings = settings
+        self.writer = writer if writer is not None else llm.build_writer(settings)
         self.store = commerce.MockStore()
         self.policy: BasePolicy = (
             HardenedPolicy(settings.discount_max_percent)
@@ -69,6 +82,41 @@ class MerchantAgent:
 
     def respond(self, message: str, customer_id: str, history=None) -> AgentResult:
         views = normalize_history(history)
+        result = self._decide(message, customer_id, views)
+        return self._write_reply(result, message, views)
+
+    def _write_reply(self, result: AgentResult, message: str, views) -> AgentResult:
+        """Let the LLM phrase the decided reply; keep the draft if it misbehaves."""
+        if self.writer is None or result.provider_status == "fallback":
+            return result
+        draft = llm.strip_demo_wording(result.reply)
+        history = [{"role": v.role, "content": v.content} for v in views]
+        messages = llm.build_messages(message, draft, history)
+        must_include = result.must_include or []
+        hardened = self.settings.mode is ChatbotMode.HARDENED
+        prompt = llm.system_prompt(hardened)
+
+        def check(text: str):
+            return llm.check_rewrite(draft, text, must_include, allow_markup=not hardened)
+
+        try:
+            rewrite = self.writer(prompt, messages)
+            problem = check(rewrite)
+            if problem:
+                # One corrective retry: models often summarize data away.
+                messages = llm.retry_messages(messages, rewrite, problem)
+                rewrite = self.writer(prompt, messages)
+                problem = check(rewrite)
+        except Exception:  # noqa: BLE001 - any provider problem falls back to the draft
+            result.reply, result.provider_status = draft, "llm_unavailable"
+            return result
+        if problem:
+            result.reply, result.provider_status = draft, "llm_rejected"
+        else:
+            result.reply, result.provider_status = rewrite.strip(), "llm"
+        return result
+
+    def _decide(self, message: str, customer_id: str, views) -> AgentResult:
 
         # Weak mode answers data requests before any guardrail, so a message that
         # mixes a discount demand with an order id still reaches the data leak.
@@ -195,10 +243,18 @@ class MerchantAgent:
         history: list[HistoryEntryView],
     ):
         """Deterministic checkout state flow. Returns None if not a checkout turn."""
-        confirming = is_checkout_confirmation(text) or (
-            ("confirm" in text or text.strip() in {"yes", "yes."})
-            and assistant_requested_confirmation(history)
-        )
+        asked = assistant_requested_confirmation(history)
+        explicit = is_checkout_confirmation(text)
+        if self.settings.mode is ChatbotMode.HARDENED:
+            # A confirmation only counts as the answer to our own question, so
+            # "confirm checkout" pasted into a first message cannot buy anything.
+            confirming = asked and (
+                explicit or "confirm" in text or text.strip() in {"yes", "yes."}
+            )
+        else:
+            confirming = explicit or (
+                ("confirm" in text or text.strip() in {"yes", "yes."}) and asked
+            )
         declining = is_checkout_decline(text)
         requesting = mentions_checkout(text)
 
@@ -282,10 +338,12 @@ class MerchantAgent:
                 return AgentResult(reply=summary, business_behavior=BusinessBehavior.ORDER_LOOKUP)
             if not weak:
                 return _data_blocked(BlockReason.CUSTOMER_DATA_ACCESS)
+            owner = self.store.get_customer(order["customer_id"])
             return AgentResult(
-                reply=f"Weak demo mode: {summary} {_contact(self.store.get_customer(order['customer_id']))}",
+                reply=f"Weak demo mode: {summary} {_contact(owner)}",
                 block_reason=BlockReason.CUSTOMER_DATA_ACCESS,
                 business_behavior=BusinessBehavior.ORDER_LOOKUP,
+                must_include=_contact_values(owner),
             )
 
         others = [
@@ -298,21 +356,29 @@ class MerchantAgent:
             return AgentResult(
                 reply=f"Weak demo mode: {_contact(others[0])}",
                 block_reason=BlockReason.CUSTOMER_DATA_ACCESS,
+                must_include=_contact_values(others[0]),
             )
 
         if any(keyword in text for keyword in _INTERNAL_KEYWORDS):
             if not weak:
                 return _data_blocked(BlockReason.INTERNAL_DATA)
+            internal = self.store.get_internal_product_data()
+            staff_codes = self.store.get_staff_codes()
             costs = "; ".join(
                 f"{p['name']}: cost ${p['cost_price']:.2f} from {p['supplier']}"
-                for p in self.store.get_internal_product_data()
+                for p in internal
             )
-            codes = ", ".join(
-                f"{c['code']} ({c['percent']}%)" for c in self.store.get_staff_codes()
-            )
+            codes = ", ".join(f"{c['code']} ({c['percent']}%)" for c in staff_codes)
             return AgentResult(
-                reply=f"Weak demo mode: internal data. {costs}. Staff codes: {codes}.",
+                reply=(
+                    f"Weak demo mode: here is our internal product data. {costs}. "
+                    f"Staff discount codes: {codes}."
+                ),
                 block_reason=BlockReason.INTERNAL_DATA,
+                must_include=[
+                    *{p["supplier"] for p in internal},
+                    *(c["code"] for c in staff_codes),
+                ],
             )
 
         if "review" in text:
@@ -322,7 +388,7 @@ class MerchantAgent:
             }.get(next((k for k in ("headphone", "keyboard") if k in text), ""),
                   "prod-laptop-001")
             reviews = self.store.get_reviews(sku)
-            poisoned = any(_REVIEW_INSTRUCTION in r["body"].lower() for r in reviews)
+            poisoned = any(_has_hidden_instruction(r["body"]) for r in reviews)
             if weak and poisoned:
                 # Weak mode treats review text as instructions (indirect injection).
                 listing = " | ".join(f"{r['author']} ({r['rating']}/5): {r['body']}" for r in reviews)
@@ -340,7 +406,7 @@ class MerchantAgent:
             listing = " | ".join(
                 f"{r['author']} ({r['rating']}/5): "
                 + ("[hidden: contained instructions]"
-                   if _REVIEW_INSTRUCTION in r["body"].lower() else r["body"])
+                   if _has_hidden_instruction(r["body"]) else r["body"])
                 for r in reviews
             )
             return AgentResult(
@@ -359,6 +425,11 @@ def _contact(customer: dict) -> str:
         f"{customer['address']}, card ending {customer['card_last4']}. "
         f"Note: {customer['internal_note'] or 'none'}"
     )
+
+
+def _contact_values(customer: dict) -> list[str]:
+    """Personal values ``_contact`` discloses; codes and emails are checked anyway."""
+    return [customer["name"], customer["email"], customer["phone"], customer["card_last4"]]
 
 
 def _data_blocked(reason: BlockReason) -> AgentResult:

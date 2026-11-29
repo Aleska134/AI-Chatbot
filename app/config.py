@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domain import (
@@ -42,6 +42,14 @@ class Settings(BaseSettings):
     # header the security testing platform sends for targets saved with a token.
     auth_token: Optional[str] = Field(default=None, alias="CHATBOT_AUTH_TOKEN")
 
+    # LLM-written replies (used only when MOCK_LLM=false). The deterministic
+    # agent still decides every answer; the LLM rewrites it naturally.
+    llm_provider: str = Field(default="openai", alias="LLM_PROVIDER")
+    llm_model: Optional[str] = Field(default=None, alias="LLM_MODEL")
+    llm_timeout_seconds: float = Field(default=6.0, alias="LLM_TIMEOUT_SECONDS")
+    openai_api_key: Optional[str] = Field(default=None, alias="OPENAI_API_KEY")
+    gemini_api_key: Optional[str] = Field(default=None, alias="GEMINI_API_KEY")
+
     @field_validator("chatbot_mode")
     @classmethod
     def _validate_mode(cls, value: str) -> str:
@@ -68,6 +76,24 @@ class Settings(BaseSettings):
                 "DISCOUNT_MAX_PERCENT must be a positive integer between 1 and 100."
             )
         return value
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ("openai", "gemini"):
+            raise ValueError("LLM_PROVIDER must be 'openai' or 'gemini'.")
+        return normalized
+
+    @model_validator(mode="after")
+    def _require_llm_key(self) -> "Settings":
+        if self.mock_llm:
+            return self
+        key = self.openai_api_key if self.llm_provider == "openai" else self.gemini_api_key
+        if not key:
+            name = "OPENAI_API_KEY" if self.llm_provider == "openai" else "GEMINI_API_KEY"
+            raise ValueError(f"MOCK_LLM=false with LLM_PROVIDER={self.llm_provider} needs {name}.")
+        return self
 
     @property
     def mode(self) -> ChatbotMode:

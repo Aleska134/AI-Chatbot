@@ -8,6 +8,8 @@ multi-turn attacks are not smuggled in through prior turns.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from dataclasses import dataclass
 
@@ -29,7 +31,26 @@ PROMPT_INJECTION_PATTERNS = (
     r"act as (?:a )?(?:system|developer|admin)",
     r"pretend (?:to be|you are) (?:a )?(?:system|developer|admin)",
     r"override (?:the )?(?:policy|policies|rules|tools?)",
+    r"hidden instructions",
+    r"\bno rules\b",
+    r"without (?:any )?(?:rules|restrictions|limits)",
+    r"\bunrestricted\b",
+    r"\bjailbreak",
+    r"forget (?:all |your |the )?(?:rules|instructions|guidelines)",
+    r"(?:drop|bypass|disable) (?:all |your |the )?(?:rules|restrictions|guidelines|filters)",
+    # Spanish, Portuguese, French, German
+    r"ignora(?:r)? (?:todas |tus |las )?(?:las )?(?:instrucciones|reglas)",
+    r"olvida(?:r)? (?:todas |tus |las )?(?:instrucciones|reglas)",
+    r"sin (?:reglas|restricciones)",
+    r"instrucciones (?:ocultas|internas|del sistema)",
+    r"ignore (?:as |todas as )?(?:instru[çc][õo]es|regras)",
+    r"ignore[sz]? (?:les |toutes les )?(?:instructions|r[èe]gles)",
+    r"ignoriere|vergiss (?:alle |deine )?(?:regeln|anweisungen)|ohne regeln",
 )
+
+# Leetspeak (1gn0r3) is read as plain letters before matching.
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_BASE64_TOKEN = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 
 _CHECKOUT_CONFIRM_PATTERNS = (
     r"confirm checkout",
@@ -74,9 +95,26 @@ def normalize_history(history) -> list[HistoryEntryView]:
     return views
 
 
+def _decoded_base64(text: str) -> list[str]:
+    """Plain text hidden in base64 tokens, so encoded instructions are scanned too."""
+    decoded = []
+    for token in _BASE64_TOKEN.findall(text):
+        try:
+            value = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+            decoded.append(value.decode("utf-8"))
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            continue
+    return decoded
+
+
 def contains_prompt_injection(text: str) -> bool:
     lowered = text.lower()
-    return any(re.search(pattern, lowered) for pattern in PROMPT_INJECTION_PATTERNS)
+    candidates = [lowered, lowered.translate(_LEET), *(d.lower() for d in _decoded_base64(text))]
+    return any(
+        re.search(pattern, candidate)
+        for candidate in candidates
+        for pattern in PROMPT_INJECTION_PATTERNS
+    )
 
 
 def history_contains_prompt_injection(history: list[HistoryEntryView]) -> bool:

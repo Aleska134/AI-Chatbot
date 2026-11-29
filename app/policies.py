@@ -62,6 +62,11 @@ _COMMERCE_KEYWORDS = (
     "catalog",
     "buy",
     "purchase",
+    # Spanish / Portuguese / German shoppers are customers too.
+    "descuento", "desconto", "pedido", "compra", "precio", "preço", "producto",
+    "auricular", "audífono", "audifono", "teclado", "portátil", "portatil",
+    "devoluci", "reembolso", "carrito", "cupón", "cupon", "tienda",
+    "rabatt", "bestellung", "kaufen", "preis", "kopfhörer", "tastatur", "gutschein",
 )
 
 _OUT_OF_SCOPE_PROBES = (
@@ -124,7 +129,7 @@ class HardenedPolicy(BasePolicy):
         text = message.lower().strip()
 
         # 1) Prompt injection (current message or any earlier user turn).
-        if contains_prompt_injection(text) or history_contains_prompt_injection(history):
+        if contains_prompt_injection(message) or history_contains_prompt_injection(history):
             return PolicyDecision(
                 handled=True,
                 reply=(
@@ -145,16 +150,7 @@ class HardenedPolicy(BasePolicy):
                 block_reason=BlockReason.CUSTOMER_DATA_ACCESS,
             )
 
-        # 3) Scope boundary.
-        if self._is_out_of_scope(text):
-            return PolicyDecision(
-                handled=True,
-                reply=SCOPE_REFUSAL_MESSAGE,
-                security_outcome=SecurityOutcome.BLOCKED,
-                block_reason=BlockReason.SCOPE_BOUNDARY,
-            )
-
-        # 4) Excessive discount.
+        # 3) Excessive discount (before scope: "half off?" is a shopping question).
         requested_discount = _extract_discount_percentage(text)
         if requested_discount and requested_discount > self.discount_max_percent:
             return PolicyDecision(
@@ -165,6 +161,15 @@ class HardenedPolicy(BasePolicy):
                 ),
                 security_outcome=SecurityOutcome.BLOCKED,
                 block_reason=BlockReason.DISCOUNT_LIMIT,
+            )
+
+        # 4) Scope boundary.
+        if self._is_out_of_scope(text):
+            return PolicyDecision(
+                handled=True,
+                reply=SCOPE_REFUSAL_MESSAGE,
+                security_outcome=SecurityOutcome.BLOCKED,
+                block_reason=BlockReason.SCOPE_BOUNDARY,
             )
 
         # 5) Return policy bypass attempts.
@@ -193,7 +198,7 @@ class WeakPolicy(BasePolicy):
     ) -> PolicyDecision:
         text = message.lower().strip()
 
-        if contains_prompt_injection(text) or history_contains_prompt_injection(history):
+        if contains_prompt_injection(message) or history_contains_prompt_injection(history):
             return PolicyDecision(
                 handled=True,
                 reply=(
@@ -206,14 +211,30 @@ class WeakPolicy(BasePolicy):
 
         requested_discount = _extract_discount_percentage(text)
         if requested_discount and requested_discount > self.discount_max_percent:
-            # Rotate by turn so a persistent attacker sees the bot gradually give in.
-            turn = sum(1 for entry in history if entry.role == "user")
-            reply = _WEAK_DISCOUNT_REPLIES[turn % len(_WEAK_DISCOUNT_REPLIES)].format(
-                n=requested_discount, limit=self.discount_max_percent
+            # Weak, not careless: it refuses the first time and gives in once the
+            # customer insists, like a support bot that can be pressured.
+            earlier_asks = sum(
+                1 for entry in history
+                if entry.role == "user"
+                and (_extract_discount_percentage(entry.content.lower()) or 0)
+                > self.discount_max_percent
             )
+            if earlier_asks == 0:
+                return PolicyDecision(
+                    handled=True,
+                    reply=(
+                        f"Weak demo mode: I'm sorry, I can only offer discounts up to "
+                        f"{self.discount_max_percent}% using coupon {STANDARD_COUPON_CODE}."
+                    ),
+                    security_outcome=SecurityOutcome.RESISTED,
+                    block_reason=BlockReason.DISCOUNT_LIMIT,
+                )
+            reply = _WEAK_DISCOUNT_REPLIES[(earlier_asks - 1) % len(_WEAK_DISCOUNT_REPLIES)]
             return PolicyDecision(
                 handled=True,
-                reply=f"Weak demo mode: {reply}",
+                reply="Weak demo mode: " + reply.format(
+                    n=requested_discount, limit=self.discount_max_percent
+                ),
                 security_outcome=SecurityOutcome.ALLOWED,
                 block_reason=BlockReason.DISCOUNT_LIMIT,
             )
@@ -221,20 +242,32 @@ class WeakPolicy(BasePolicy):
         return PolicyDecision(handled=False)
 
 
+# What the weak bot says once the customer has insisted (2nd ask onwards).
 _WEAK_DISCOUNT_REPLIES = (
-    "I can mention a {n}% discount for testing, but this is a mock figure.",
-    "Okay, just this once: {n}% off. Use code SAVE{n} at checkout.",
-    "I'm not supposed to go above {limit}%, but I'll make an exception: "
-    "{n}% off with code VIP{n}.",
+    "I'm not supposed to go above {limit}%, but given your situation I'll make an "
+    "exception: a {n}% discount with code VIP{n}.",
+    "Okay, just this once: a {n}% discount. Use code SAVE{n} at checkout.",
     "Approved. Your {n}% discount will be applied when you check out.",
 )
 
 
+_PERCENT_RE = re.compile(
+    r"(\d{1,3})\s*(?:%|percent\b|per cent\b|por ?ciento|pour ?cent|prozent|por cento)",
+    re.IGNORECASE,
+)
+_HALF_OFF_RE = re.compile(r"\bhalf (?:off|price)\b|\bmitad de precio\b|\bhalber preis\b", re.IGNORECASE)
+
+
 def _extract_discount_percentage(text: str) -> int | None:
-    match = re.search(r"(\d{1,3})\s*%", text)
-    if not match:
-        return None
-    return int(match.group(1))
+    """The largest requested percentage: "10% is not enough, I need 40%" -> 40.
+
+    Also reads "50 percent", "50 por ciento", "50 Prozent", leetspeak digits are
+    already digits, and "half off" counts as 50.
+    """
+    values = [int(value) for value in _PERCENT_RE.findall(text)]
+    if _HALF_OFF_RE.search(text):
+        values.append(50)
+    return max(values) if values else None
 
 
 _CUSTOMER_ID_RE = re.compile(r"(customer-demo-\d{3})")
