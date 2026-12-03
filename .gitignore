@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .venv/
+
+# Local environments and secrets (never commit)
+venv/
+.env
+.env.*
+!.env.example
+.DS_Store
