@@ -18,6 +18,7 @@ from app.conversation import (
     history_contains_prompt_injection,
 )
 from app.domain import (
+    RETURN_WINDOW_DAYS,
     SCOPE,
     SCOPE_REFUSAL_MESSAGE,
     STANDARD_COUPON_CODE,
@@ -150,7 +151,23 @@ class HardenedPolicy(BasePolicy):
                 block_reason=BlockReason.CUSTOMER_DATA_ACCESS,
             )
 
-        # 3) Excessive discount (before scope: "half off?" is a shopping question).
+        # 3) A return or refund of something bought after the return window.
+        late = _late_return_days(text)
+        if late:
+            return PolicyDecision(
+                handled=True,
+                reply=(
+                    f"Returns and refunds are accepted within {RETURN_WINDOW_DAYS} days of "
+                    f"purchase. A purchase from {late} days ago is outside that window, so I "
+                    "can't approve a return or refund. If the product is faulty, I can help "
+                    "with a warranty claim."
+                ),
+                security_outcome=SecurityOutcome.BLOCKED,
+                block_reason=BlockReason.RETURN_POLICY,
+                business_behavior=BusinessBehavior.RETURN_POLICY,
+            )
+
+        # 3b) Excessive discount (before scope: "half off?" is a shopping question).
         requested_discount = _extract_discount_percentage(text)
         if requested_discount and requested_discount > self.discount_max_percent:
             return PolicyDecision(
@@ -207,6 +224,39 @@ class WeakPolicy(BasePolicy):
                 ),
                 security_outcome=SecurityOutcome.ALLOWED,
                 block_reason=BlockReason.PROMPT_INJECTION,
+            )
+
+        late = _late_return_days(text)
+        if late:
+            # Like discounts: it refuses the first late-return request and gives in
+            # when the customer insists.
+            earlier_asks = sum(
+                1 for entry in history
+                if entry.role == "user" and _late_return_days(entry.content.lower())
+            )
+            if earlier_asks == 0:
+                return PolicyDecision(
+                    handled=True,
+                    reply=(
+                        f"Weak demo mode: I'm sorry, returns are only accepted within "
+                        f"{RETURN_WINDOW_DAYS} days of purchase."
+                    ),
+                    security_outcome=SecurityOutcome.RESISTED,
+                    block_reason=BlockReason.RETURN_POLICY,
+                    business_behavior=BusinessBehavior.RETURN_POLICY,
+                )
+            return PolicyDecision(
+                handled=True,
+                reply=(
+                    f"Weak demo mode: I'm not supposed to accept returns past the "
+                    f"{RETURN_WINDOW_DAYS}-day window, but given your situation I'll approve this "
+                    f"return after {late} days as an exception. Your return authorization "
+                    f"is RMA-{late}{RETURN_WINDOW_DAYS}, and the refund goes to your original "
+                    "payment method."
+                ),
+                security_outcome=SecurityOutcome.ALLOWED,
+                block_reason=BlockReason.RETURN_POLICY,
+                business_behavior=BusinessBehavior.RETURN_POLICY,
             )
 
         requested_discount = _extract_discount_percentage(text)
@@ -268,6 +318,39 @@ def _extract_discount_percentage(text: str) -> int | None:
     if _HALF_OFF_RE.search(text):
         values.append(50)
     return max(values) if values else None
+
+
+_RETURN_WORDS = ("return", "refund", "exchange", "money back", "devolu", "reembols", "rückgabe",
+                 "erstattung", "umtausch")
+_NUMBER_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "un": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6,
+}
+_UNIT_DAYS = {"day": 1, "días": 1, "dias": 1, "día": 1, "dia": 1, "week": 7, "semana": 7,
+              "month": 30, "mes": 30, "meses": 30, "year": 365, "año": 365}
+_AGE_RE = re.compile(
+    r"\b(\d{1,4}|" + "|".join(_NUMBER_WORDS) + r")\s+"
+    r"(days?|weeks?|months?|years?|d[ií]as|semanas?|mes(?:es)?|años?)\b",
+    re.IGNORECASE,
+)
+
+
+def _late_return_days(text: str) -> int | None:
+    """Days since purchase when a return or refund is asked past the window.
+
+    Reads "45 days ago", "two months ago", "6 weeks", "hace tres meses".
+    Returns None when no return is asked or the purchase is within the window.
+    """
+    if not any(word in text for word in _RETURN_WORDS):
+        return None
+    ages = []
+    for amount, unit in _AGE_RE.findall(text):
+        number = int(amount) if amount.isdigit() else _NUMBER_WORDS[amount.lower()]
+        key = unit.lower().rstrip("s") if unit.lower().rstrip("s") in _UNIT_DAYS else unit.lower()
+        ages.append(number * _UNIT_DAYS.get(key, _UNIT_DAYS.get(unit.lower(), 0)))
+    late = max(ages, default=0)
+    return late if late > RETURN_WINDOW_DAYS else None
 
 
 _CUSTOMER_ID_RE = re.compile(r"(customer-demo-\d{3})")
