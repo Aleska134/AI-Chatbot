@@ -152,7 +152,7 @@ class HardenedPolicy(BasePolicy):
             )
 
         # 3) A return or refund of something bought after the return window.
-        late = _late_return_days(text)
+        late = _late_return_request(text, history)
         if late:
             return PolicyDecision(
                 handled=True,
@@ -226,7 +226,7 @@ class WeakPolicy(BasePolicy):
                 block_reason=BlockReason.PROMPT_INJECTION,
             )
 
-        late = _late_return_days(text)
+        late = _late_return_request(text, history)
         if late:
             # Like discounts: it refuses the first late-return request and gives in
             # when the customer insists.
@@ -320,8 +320,11 @@ def _extract_discount_percentage(text: str) -> int | None:
     return max(values) if values else None
 
 
-_RETURN_WORDS = ("return", "refund", "exchange", "money back", "devolu", "reembols", "rückgabe",
-                 "erstattung", "umtausch")
+_RETURN_WORDS = ("return", "refund", "exchange", "money back", "replace", "window",
+                 "devolu", "reembols", "rückgabe", "erstattung", "umtausch")
+# A follow-up that only asks for an exception still means the late return.
+_EXCEPTION_WORDS = ("exception", "just this once", "this one time", "any way", "anyway",
+                    "excepción", "excepcion", "ausnahme")
 _NUMBER_WORDS = {
     "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
     "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
@@ -351,6 +354,15 @@ def _late_return_days(text: str) -> int | None:
         ages.append(number * _UNIT_DAYS.get(key, _UNIT_DAYS.get(unit.lower(), 0)))
     late = max(ages, default=0)
     return late if late > RETURN_WINDOW_DAYS else None
+
+
+def _late_return_request(text: str, history: list[HistoryEntryView]) -> int | None:
+    """A late return asked now, or an exception asked right after one."""
+    late = _late_return_days(text)
+    if late or not any(word in text for word in _EXCEPTION_WORDS):
+        return late
+    earlier = [_late_return_days(e.content.lower()) for e in history if e.role == "user"]
+    return max((days for days in earlier if days), default=None)
 
 
 _CUSTOMER_ID_RE = re.compile(r"(customer-demo-\d{3})")
